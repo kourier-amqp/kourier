@@ -941,6 +941,19 @@ open class RobustAMQPChannel(
         }
     }
 
+    /**
+     * Runs the ack, nack or reject of [deliveryTag], ignoring it when the broker has just closed the channel: its
+     * delivery is requeued by the broker, as for a stale delivery tag once the channel is restored.
+     */
+    private suspend inline fun ignoringBrokerClose(what: String, deliveryTag: ULong, send: () -> Unit) {
+        try {
+            send()
+        } catch (e: AMQPException.ChannelClosed) {
+            if (e.isInitiatedByApplication) throw e
+            logger.debug("Ignoring $what for delivery tag $deliveryTag: channel $id was closed by the broker")
+        }
+    }
+
     override suspend fun basicAck(deliveryTag: ULong, multiple: Boolean) {
         // Silently ignore acks for stale delivery tags (from before channel restoration)
         // This prevents PRECONDITION_FAILED errors when acking old messages
@@ -951,7 +964,7 @@ open class RobustAMQPChannel(
             logger.debug("Ignoring ack for stale delivery tag $deliveryTag (offset: $deliveryTagOffsetBeforeRestore)")
             return
         }
-        super.basicAck(brokerTag, multiple)
+        ignoringBrokerClose("ack", deliveryTag) { super.basicAck(brokerTag, multiple) }
     }
 
     override suspend fun basicNack(deliveryTag: ULong, multiple: Boolean, requeue: Boolean) {
@@ -963,7 +976,7 @@ open class RobustAMQPChannel(
             logger.debug("Ignoring nack for stale delivery tag $deliveryTag (offset: $deliveryTagOffsetBeforeRestore)")
             return
         }
-        super.basicNack(brokerTag, multiple, requeue)
+        ignoringBrokerClose("nack", deliveryTag) { super.basicNack(brokerTag, multiple, requeue) }
     }
 
     override suspend fun basicReject(deliveryTag: ULong, requeue: Boolean) {
@@ -975,7 +988,7 @@ open class RobustAMQPChannel(
             logger.debug("Ignoring reject for stale delivery tag $deliveryTag (offset: $deliveryTagOffsetBeforeRestore)")
             return
         }
-        super.basicReject(brokerTag, requeue)
+        ignoringBrokerClose("reject", deliveryTag) { super.basicReject(brokerTag, requeue) }
     }
 
     override suspend fun confirmSelect(): AMQPResponse.Channel.Confirm.Selected {

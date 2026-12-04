@@ -110,23 +110,22 @@ open class DefaultAMQPChannel(
      * connection under its write lock: a frame written before the close of the channel is written before it, and any
      * frame after it is refused here rather than sent to the broker.
      */
-    @PublishedApi
     internal fun checkCanSend(frames: Array<out Frame>) {
         val payload = frames.singleOrNull()?.payload
         val refusal = sendRefusal
-        val closedByBroker = refusal != null && !refusal.isInitiatedByApplication
-        if (payload is Frame.Method.Channel.Close && !closedByBroker) {
-            // The close of the application: anything written after it is refused, anything written before (e.g. the
-            // restore a robust channel waits for before closing) is not.
-            sendRefusal = AMQPException.ChannelClosed(
-                replyCode = payload.replyCode,
-                replyText = payload.replyText,
-                isInitiatedByApplication = true,
-            )
+        if (refusal == null) {
+            if (payload is Frame.Method.Channel.Close) {
+                // The close of the application: anything written after it is refused, anything written before (e.g.
+                // the restore a robust channel waits for before closing) is not.
+                sendRefusal = AMQPException.ChannelClosed(
+                    replyCode = payload.replyCode,
+                    replyText = payload.replyText,
+                    isInitiatedByApplication = true,
+                )
+            }
             return
         }
-        if (refusal == null) return
-        if (payload is Frame.Method.Channel.Open && closedByBroker) {
+        if (payload is Frame.Method.Channel.Open && !refusal.isInitiatedByApplication) {
             // The channel is opened again after the broker closed it (the restore of a robust channel).
             sendRefusal = null
             return
@@ -241,12 +240,21 @@ open class DefaultAMQPChannel(
         if (channelClosed.isCompleted && channelClosed.await().isInitiatedByApplication) {
             return@withLock AMQPResponse.Channel.Closed(channelId = id)
         }
-        this.state = ConnectionState.SHUTTING_DOWN
         val closed = AMQPException.ChannelClosed(
             replyCode = code,
             replyText = reason,
             isInitiatedByApplication = true
         )
+        if (sendRefusal != null && !channelClosed.isCompleted) {
+            // The broker no longer knows the channel, and would close the connection on a channel.close: either it
+            // has closed the channel itself (its close has not been handled yet), or a previous close() sent the
+            // close and failed before its answer (e.g. RpcTimeout). Complete the close locally. Completing
+            // channelClosed first also stops a robust channel from restoring a channel the application closed.
+            channelClosed.complete(closed)
+            cancelAll(closed)
+            return@withLock AMQPResponse.Channel.Closed(channelId = id)
+        }
+        this.state = ConnectionState.SHUTTING_DOWN
         val close = Frame(
             channelId = id,
             payload = Frame.Method.Channel.Close(
