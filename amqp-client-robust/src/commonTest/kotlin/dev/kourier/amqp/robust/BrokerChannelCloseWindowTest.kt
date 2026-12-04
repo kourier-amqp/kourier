@@ -1,6 +1,7 @@
 package dev.kourier.amqp.robust
 
 import dev.kourier.amqp.AMQPException
+import dev.kourier.amqp.AMQPResponse
 import dev.kourier.amqp.ChannelId
 import dev.kourier.amqp.channel.AMQPChannel
 import dev.kourier.amqp.connection.AMQPConfig
@@ -87,6 +88,30 @@ class BrokerChannelCloseWindowTest {
             assertEquals(ConnectionState.CLOSED, channel.state)
             assertTrue(channel.channelClosed.await().isInitiatedByApplication)
             assertConnectionWorks(connection)
+        }
+    }
+
+    /** The consumers of a channel the application closes right after the broker did are told, and stop. */
+    @Test
+    fun closeRightAfterABrokerCloseEndsTheConsumers() = runTest {
+        withLateBrokerCloseConnection { connection ->
+            val channel = connection.openChannel()
+            val queue = "test-broker-close-window-consumer-${Uuid.random()}"
+            channel.queueDeclare(queue, durable = false, exclusive = false, autoDelete = false, arguments = emptyMap())
+            try {
+                val deliveries = channel.basicConsume(queue, noAck = true)
+                val canceled = CompletableDeferred<AMQPResponse.Channel>()
+                channel.basicConsume(queue, noAck = true, onDelivery = {}, onCanceled = { canceled.complete(it) })
+
+                closeOnTheBroker(channel)
+                withTimeout(5.seconds) { channel.close() }
+
+                assertTrue(withTimeout(5.seconds) { deliveries.receiveCatching() }.isClosed)
+                assertIs<AMQPResponse.Channel.Closed>(withTimeout(5.seconds) { canceled.await() })
+                assertConnectionWorks(connection)
+            } finally {
+                runCatching { withTimeout(5.seconds) { connection.openChannel().queueDelete(queue) } }
+            }
         }
     }
 
