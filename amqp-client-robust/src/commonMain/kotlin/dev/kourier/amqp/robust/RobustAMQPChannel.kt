@@ -569,6 +569,8 @@ open class RobustAMQPChannel(
 
     private suspend fun restoreAfterBrokerClose() {
         if (state == ConnectionState.CLOSED) return // Already closed
+        // The application is closing the channel (its close crossed the broker's): it is not restored.
+        if (state == ConnectionState.SHUTTING_DOWN) return
         // If the connection itself is not open, connectionFactory() will restore this channel;
         // attempting a channel-level restore here would race with that.
         if (connection.state != ConnectionState.OPEN) return

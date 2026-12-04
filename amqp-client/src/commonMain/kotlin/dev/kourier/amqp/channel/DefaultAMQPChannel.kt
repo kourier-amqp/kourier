@@ -140,6 +140,9 @@ open class DefaultAMQPChannel(
      * from then on, the channel sends nothing more until it is opened again.
      */
     internal fun refuseFramesAfterBrokerClose(closed: AMQPException.ChannelClosed) {
+        // A close of the application crossed the broker's: the channel is being closed for good, and a restore of a
+        // robust channel must not open it again.
+        if (sendRefusal?.isInitiatedByApplication == true) return
         sendRefusal = closed
     }
 

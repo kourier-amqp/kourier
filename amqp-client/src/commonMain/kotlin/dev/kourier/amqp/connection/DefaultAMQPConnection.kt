@@ -398,15 +398,16 @@ open class DefaultAMQPConnection(
                     replyText = payload.replyText,
                     isInitiatedByApplication = false
                 )
+                // Arm restore BEFORE the Channel.Closed is observable (and before the frames of the channel are
+                // refused, which a robust close() relies on), so exactly one restore runs per broker close —
+                // consumed by the first of the two restore triggers (the launch below + the in-flight RPC's
+                // `.also { cancelAll }`). See NEW-31.
+                channel?.onBrokerClose()
                 // Before the close-ok: once the broker has it, it forgets the channel, and closes the whole
                 // connection on any other frame sent on the channel (e.g. an ack racing this close).
                 channel?.refuseFramesAfterBrokerClose(exception)
                 write(closeOk)
                 channel?.let { channel ->
-                    // Arm restore BEFORE the Channel.Closed is observable, so exactly one restore
-                    // runs per broker close — consumed by the first of the two restore triggers
-                    // (this launch + the in-flight RPC's `.also { cancelAll }`). See NEW-31.
-                    channel.onBrokerClose()
                     channel.channelResponses.emit(
                         AMQPResponse.Channel.Closed(
                             channelId = frame.channelId,
