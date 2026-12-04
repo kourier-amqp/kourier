@@ -113,7 +113,8 @@ class ReconnectHandshakeTest {
             withTimeout(5.seconds) { connection.hookRan.await() }
 
             withTimeout(20.seconds) { reopened.await() }
-            assertEquals(ConnectionState.OPEN, connection.state)
+            // connection.open-ok is published before connect() marks the connection open.
+            withTimeout(5.seconds) { while (connection.state != ConnectionState.OPEN) delay(10.milliseconds) }
             assertWorks(channel)
             assertWorks(connection.openChannel())
         }
