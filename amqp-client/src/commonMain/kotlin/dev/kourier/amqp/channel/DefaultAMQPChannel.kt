@@ -195,6 +195,15 @@ open class DefaultAMQPChannel(
     @InternalAmqpApi
     open fun onBrokerClose() {}
 
+    /**
+     * Called by [close] when the application closes the channel right after the broker closed it, before the
+     * channel handled that close, once the close is completed locally. Base channels have nothing to do: their
+     * consumers were told by the broker's close. `RobustAMQPChannel` overrides it to tell its consumers, which took the
+     * broker's close as one to restore.
+     */
+    @InternalAmqpApi
+    protected open suspend fun onClosedAfterBrokerClose() {}
+
     open suspend fun cancelAll(channelClosed: AMQPException.ChannelClosed) {
         if (state == ConnectionState.CLOSED) return // Already closed
         // Complete the channelClosed deferred BEFORE flipping state to CLOSED. Reason: the
@@ -245,13 +254,28 @@ open class DefaultAMQPChannel(
             replyText = reason,
             isInitiatedByApplication = true
         )
-        if (sendRefusal != null && !channelClosed.isCompleted) {
+        val refusal = sendRefusal
+        if (refusal != null && !channelClosed.isCompleted) {
             // The broker no longer knows the channel, and would close the connection on a channel.close: either it
             // has closed the channel itself (its close has not been handled yet), or a previous close() sent the
-            // close and failed before its answer (e.g. RpcTimeout). Complete the close locally. Completing
-            // channelClosed first also stops a robust channel from restoring a channel the application closed.
+            // close and failed before its answer (e.g. RpcTimeout). Complete the close locally.
+            val closedByBroker = !refusal.isInitiatedByApplication
+            // The consumers handle the broker's close first: it is emitted right after the refusal is set, and ends
+            // their listeners.
+            if (closedByBroker) listeningJobsMutex.withLock { listeningJobs.toList() }.joinAll()
+            // Refuses the channel.open of a restore of a robust channel from now on, and completing channelClosed
+            // first stops such a restore from starting.
+            sendRefusal = closed
             channelClosed.complete(closed)
+            // Ends the listeners still waiting for the answer of the previous close.
+            channelResponses.emit(AMQPResponse.Channel.Closed(channelId = id))
             cancelAll(closed)
+            if (closedByBroker) {
+                // The broker has received its close-ok: the channel id is free. (A channel removed on the broker's
+                // close already was, and its id may be in use again.)
+                if (!shouldRemoveOnBrokerClose()) connection.channels.remove(id)
+                onClosedAfterBrokerClose()
+            }
             return@withLock AMQPResponse.Channel.Closed(channelId = id)
         }
         this.state = ConnectionState.SHUTTING_DOWN

@@ -115,7 +115,9 @@ open class RobustAMQPConnection(
             // the restore loop reads it, causing both the user's openChannel and a phantom restore
             // to send Channel.Open concurrently — the broker rejects the second one with
             // CHANNEL_ERROR "second 'channel.open' seen" (504) and tears down the connection.
+            // A channel the application has closed is not restored.
             val channelsToRestore = channels.list().filterIsInstance<RobustAMQPChannel>()
+                .filter { !it.channelClosed.isCompleted }
             try {
                 openConnection()
                 // Restore channels concurrently — sequential restore would make the worst-case

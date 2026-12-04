@@ -518,6 +518,23 @@ open class RobustAMQPChannel(
         }
     }
 
+    override suspend fun onClosedAfterBrokerClose() {
+        // The listeners of the consumers took the broker's close for one to restore, told no one, and are gone: the
+        // consumers are told here, as for a close by the application.
+        val consumers = consumedQueues.values.toList()
+        consumedQueues.clear()
+        val closed = AMQPResponse.Channel.Closed(channelId = id)
+        consumers.forEach { consumedQueue ->
+            try {
+                consumedQueue.onCanceled(closed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.error("Error in the cancellation of consumer ${consumedQueue.consumerTag} on channel $id", e)
+            }
+        }
+    }
+
     override suspend fun prepareForWrite() {
         // Wait for any in-progress restore before letting a user-initiated write proceed.
         // Invoked by:
