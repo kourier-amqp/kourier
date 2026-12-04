@@ -67,7 +67,8 @@ interface AMQPConnection {
     /**
      * Opens a new channel.
      *
-     * Can be used only when the connection is connected.
+     * Can be used only when the connection is connected. While a robust connection reconnects, waits for it to be
+     * open again. Throws [AMQPException.ConnectionClosed] once the connection is closed.
      * The channel ID is automatically assigned (next free one).
      *
      * @return the opened [AMQPChannel]

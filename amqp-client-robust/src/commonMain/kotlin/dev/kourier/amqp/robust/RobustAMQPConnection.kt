@@ -1,5 +1,6 @@
 package dev.kourier.amqp.robust
 
+import dev.kourier.amqp.AMQPException
 import dev.kourier.amqp.AMQPResponse
 import dev.kourier.amqp.ChannelId
 import dev.kourier.amqp.Frame
@@ -41,6 +42,9 @@ open class RobustAMQPConnection(
 
     private var reconnectSubscription: Job? = null
 
+    @Volatile
+    private var closedByApplication = false
+
     /**
      * Per-iteration close signal. Recreated at the top of each [connectionFactory] iteration
      * and completed by either [closeFromBroker] (the read loop) or [forceReconnect].
@@ -68,8 +72,15 @@ open class RobustAMQPConnection(
         // Wait directly on the connectionOpened Deferred (completed inside super.connect())
         // instead of subscribing to connectionResponses, which would race with the launched
         // factory's emit and could miss the Connected event entirely on fast loopback.
-        withTimeout(config.server.timeout.inWholeMilliseconds) {
-            connectionOpened.await()
+        try {
+            withTimeout(config.server.timeout.inWholeMilliseconds) {
+                connectionOpened.await()
+            }
+        } catch (e: Throwable) {
+            // The caller gets no connection: stop the loop, which would otherwise retry on its own forever.
+            reconnectSubscription?.cancel()
+            reconnectSubscription = null
+            throw e
         }
     }
 
@@ -130,9 +141,11 @@ open class RobustAMQPConnection(
                 // Iteration completed normally (connection was opened and later closed).
                 // Reset the backoff so the next failure path starts fresh.
                 retryDelay = initialDelay
-            } catch (e: CancellationException) {
-                throw e
             } catch (e: Exception) {
+                // A handshake that never completes (e.g. aborted by the broker with a handshake_error) fails with the
+                // TimeoutCancellationException of its timeout, a CancellationException: only the cancellation of this
+                // loop stops it, any other failure is retried.
+                if (e is CancellationException) currentCoroutineContext().ensureActive()
                 logger.error("Connection factory failed, will retry in $retryDelay", e)
                 // delay() is a cooperative cancellation point — an in-flight close() that
                 // cancels reconnectSubscription will short-circuit the sleep cleanly.
@@ -150,10 +163,19 @@ open class RobustAMQPConnection(
         RobustAMQPChannel(this, id, frameMax)
 
     override suspend fun close(reason: String, code: UShort): AMQPResponse.Connection.Closed {
+        val reconnecting = !closedByApplication && state == ConnectionState.SHUTTING_DOWN
+        closedByApplication = true
         reconnectSubscription?.cancel()
         reconnectSubscription = null
         iterationClosed.complete(Unit)
 
+        if (reconnecting) {
+            // The connection was lost and is not open again yet: there is nothing to close on the broker, but the
+            // connection must still end, so that what waits for it to open (openChannel) fails instead of waiting.
+            cancelAll(AMQPException.ConnectionClosed(replyCode = code, replyText = reason, isInitiatedByApplication = true))
+            // Unless the reconnect has just opened the connection: then it is closed on the broker as usual.
+            if (connectionClosed.isCompleted) return AMQPResponse.Connection.Closed
+        }
         return super.close(reason, code)
     }
 
