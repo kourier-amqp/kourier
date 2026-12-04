@@ -9,6 +9,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.channels.produce
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.concurrent.Volatile
@@ -38,8 +39,9 @@ open class DefaultAMQPChannel(
     @InternalAmqpApi
     val writeMutex = Mutex()
 
-    // Serializes close(), so that a second close waits for the first and then sends nothing.
+    // The close in progress, if any: a second close waits for it, and then sends nothing. Set under closeMutex.
     private val closeMutex = Mutex()
+    private var closeAttempt: CompletableDeferred<Unit>? = null
 
     // Set once the channel must send nothing more: the application has sent its close, or the broker has closed it.
     // The broker forgets the channel once it has answered (or received) the close-ok, and answers any later frame on
@@ -195,15 +197,6 @@ open class DefaultAMQPChannel(
     @InternalAmqpApi
     open fun onBrokerClose() {}
 
-    /**
-     * Called by [close] when the application closes the channel right after the broker closed it, before the
-     * channel handled that close, once the close is completed locally. Base channels have nothing to do: their
-     * consumers were told by the broker's close. `RobustAMQPChannel` overrides it to tell its consumers, which took the
-     * broker's close as one to restore.
-     */
-    @InternalAmqpApi
-    protected open suspend fun onClosedAfterBrokerClose() {}
-
     open suspend fun cancelAll(channelClosed: AMQPException.ChannelClosed) {
         if (state == ConnectionState.CLOSED) return // Already closed
         // Complete the channelClosed deferred BEFORE flipping state to CLOSED. Reason: the
@@ -243,12 +236,36 @@ open class DefaultAMQPChannel(
     override suspend fun close(
         reason: String,
         code: UShort,
-    ): AMQPResponse.Channel.Closed = closeMutex.withLock {
-        // Already closed by the application: a second channel.close would reach the broker after it has forgotten the
-        // channel, and the broker would close the connection.
-        if (channelClosed.isCompleted && channelClosed.await().isInitiatedByApplication) {
-            return@withLock AMQPResponse.Channel.Closed(channelId = id)
+    ): AMQPResponse.Channel.Closed {
+        while (true) {
+            // Already closed by the application: a second channel.close would reach the broker after it has forgotten
+            // the channel, and the broker would close the connection.
+            if (channelClosed.isCompleted && channelClosed.await().isInitiatedByApplication) {
+                return AMQPResponse.Channel.Closed(channelId = id)
+            }
+            // A single close at a time. The others wait for it without holding a lock: a close called from a callback
+            // of a consumer, which the running close waits for, returns as soon as the channel is closed.
+            val (attempt, running) = closeMutex.withLock {
+                val current = closeAttempt
+                if (current != null && !current.isCompleted) null to current
+                else CompletableDeferred<Unit>().also { closeAttempt = it } to null
+            }
+            if (running != null) {
+                select {
+                    running.onJoin {}
+                    channelClosed.onJoin {}
+                }
+                continue
+            }
+            try {
+                return closeOnce(reason, code)
+            } finally {
+                attempt!!.complete(Unit)
+            }
         }
+    }
+
+    private suspend fun closeOnce(reason: String, code: UShort): AMQPResponse.Channel.Closed {
         val closed = AMQPException.ChannelClosed(
             replyCode = code,
             replyText = reason,
@@ -256,27 +273,15 @@ open class DefaultAMQPChannel(
         )
         val refusal = sendRefusal
         if (refusal != null && !channelClosed.isCompleted) {
-            // The broker no longer knows the channel, and would close the connection on a channel.close: either it
-            // has closed the channel itself (its close has not been handled yet), or a previous close() sent the
-            // close and failed before its answer (e.g. RpcTimeout). Complete the close locally.
-            val closedByBroker = !refusal.isInitiatedByApplication
-            // The consumers handle the broker's close first: it is emitted right after the refusal is set, and ends
-            // their listeners.
-            if (closedByBroker) listeningJobsMutex.withLock { listeningJobs.toList() }.joinAll()
-            // Refuses the channel.open of a restore of a robust channel from now on, and completing channelClosed
-            // first stops such a restore from starting.
-            sendRefusal = closed
+            // The broker has closed the channel, and its close is being handled: there is nothing to close on the
+            // broker, which would close the connection on a channel.close (a robust channel is restored meanwhile).
+            if (!refusal.isInitiatedByApplication) throw refusal
+            // A previous close() sent the close and failed before its answer (e.g. RpcTimeout): the broker forgets
+            // the channel. Complete the close locally, and end the listeners still waiting for the answer.
             channelClosed.complete(closed)
-            // Ends the listeners still waiting for the answer of the previous close.
             channelResponses.emit(AMQPResponse.Channel.Closed(channelId = id))
             cancelAll(closed)
-            if (closedByBroker) {
-                // The broker has received its close-ok: the channel id is free. (A channel removed on the broker's
-                // close already was, and its id may be in use again.)
-                if (!shouldRemoveOnBrokerClose()) connection.channels.remove(id)
-                onClosedAfterBrokerClose()
-            }
-            return@withLock AMQPResponse.Channel.Closed(channelId = id)
+            return AMQPResponse.Channel.Closed(channelId = id)
         }
         this.state = ConnectionState.SHUTTING_DOWN
         val close = Frame(
@@ -288,7 +293,7 @@ open class DefaultAMQPChannel(
                 methodId = 0u,
             )
         )
-        writeAndWaitForResponse<AMQPResponse.Channel.Closed>(close).also {
+        return writeAndWaitForResponse<AMQPResponse.Channel.Closed>(close).also {
             cancelAll(closed)
         }
     }

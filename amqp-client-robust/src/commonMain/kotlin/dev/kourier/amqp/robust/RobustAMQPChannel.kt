@@ -62,8 +62,14 @@ open class RobustAMQPChannel(
     @Volatile
     private var pendingRestore = false
 
+    // Completed once the broker's last close has been handled (the channel restored, or the restore skipped or failed).
+    // A close() refused because the broker had just closed the channel waits for it, then closes the restored channel.
+    @Volatile
+    private var brokerCloseHandled = CompletableDeferred(Unit)
+
     override fun onBrokerClose() {
         pendingRestore = true
+        if (brokerCloseHandled.isCompleted) brokerCloseHandled = CompletableDeferred()
     }
 
     // Adjusted delivery tag tracking (similar to Java client's RecoveryAwareChannelN):
@@ -518,23 +524,6 @@ open class RobustAMQPChannel(
         }
     }
 
-    override suspend fun onClosedAfterBrokerClose() {
-        // The listeners of the consumers took the broker's close for one to restore, told no one, and are gone: the
-        // consumers are told here, as for a close by the application.
-        val consumers = consumedQueues.values.toList()
-        consumedQueues.clear()
-        val closed = AMQPResponse.Channel.Closed(channelId = id)
-        consumers.forEach { consumedQueue ->
-            try {
-                consumedQueue.onCanceled(closed)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                logger.error("Error in the cancellation of consumer ${consumedQueue.consumerTag} on channel $id", e)
-            }
-        }
-    }
-
     override suspend fun prepareForWrite() {
         // Wait for any in-progress restore before letting a user-initiated write proceed.
         // Invoked by:
@@ -548,9 +537,28 @@ open class RobustAMQPChannel(
         if (currentChannelRestoreContext() == null) restoreCompleted.await()
     }
 
+    override suspend fun close(reason: String, code: UShort): AMQPResponse.Channel.Closed = try {
+        super.close(reason, code)
+    } catch (e: AMQPException.ChannelClosed) {
+        if (e.isInitiatedByApplication) throw e
+        // The broker had just closed the channel, and a channel.close would have closed the connection: close the
+        // channel once its restore has opened it again.
+        brokerCloseHandled.await()
+        restoreLatch.withLock {} // A restore already running when the broker's close was handled.
+        super.close(reason, code)
+    }
+
     override suspend fun cancelAll(channelClosed: AMQPException.ChannelClosed) {
         if (channelClosed.isInitiatedByApplication) return super.cancelAll(channelClosed)
+        val handled = brokerCloseHandled
+        try {
+            restoreAfterBrokerClose()
+        } finally {
+            handled.complete(Unit)
+        }
+    }
 
+    private suspend fun restoreAfterBrokerClose() {
         if (state == ConnectionState.CLOSED) return // Already closed
         // If the connection itself is not open, connectionFactory() will restore this channel;
         // attempting a channel-level restore here would race with that.
