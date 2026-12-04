@@ -544,7 +544,16 @@ open class RobustAMQPChannel(
         // The broker had just closed the channel, and a channel.close would have closed the connection: close the
         // channel once its restore has opened it again.
         brokerCloseHandled.await()
-        restoreLatch.withLock {} // A restore already running when the broker's close was handled.
+        // Under the latch: after a restore already running when the broker's close was handled, and atomically with
+        // the retry of a refused restore, which checks the state under it.
+        restoreLatch.withLock {
+            // The restore failed, or the broker refused it and it waits for its retry: the channel stays closed, and
+            // marking it closing stops the retries.
+            if (state == ConnectionState.CLOSED) {
+                state = ConnectionState.SHUTTING_DOWN
+                throw e
+            }
+        }
         super.close(reason, code)
     }
 
