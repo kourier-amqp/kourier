@@ -73,7 +73,10 @@ class BrokerChannelCloseWindowTest {
         return refused
     }
 
-    /** The application closes the channel right after the broker did: the channel stays closed, it is not restored. */
+    /**
+     * The application closes the channel right after the broker did: the close waits for the restore, then closes the
+     * channel, which stays closed.
+     */
     @Test
     fun closeRightAfterABrokerCloseIsNotUndoneByTheRestore() = runTest {
         withLateBrokerCloseConnection { connection ->
@@ -91,7 +94,7 @@ class BrokerChannelCloseWindowTest {
         }
     }
 
-    /** The consumers of a channel the application closes right after the broker did are told, and stop. */
+    /** The consumers of a channel the application closes right after the broker did are told, once restored, and stop. */
     @Test
     fun closeRightAfterABrokerCloseEndsTheConsumers() = runTest {
         withLateBrokerCloseConnection { connection ->
@@ -112,6 +115,33 @@ class BrokerChannelCloseWindowTest {
             } finally {
                 runCatching { withTimeout(5.seconds) { connection.openChannel().queueDelete(queue) } }
             }
+        }
+    }
+
+    /** A consumer may close its channel from its cancellation, whether the channel closes right after a broker close or not. */
+    @Test
+    fun closeFromTheCancellationOfAConsumerDoesNotHang() = runTest {
+        withLateBrokerCloseConnection { connection ->
+            for (afterABrokerClose in listOf(false, true)) {
+                val channel = connection.openChannel()
+                val queue = "test-broker-close-window-callback-${Uuid.random()}"
+                channel.queueDeclare(queue, durable = false, exclusive = false, autoDelete = false, arguments = emptyMap())
+                try {
+                    val canceled = CompletableDeferred<Unit>()
+                    channel.basicConsume(queue, noAck = true, onDelivery = {}, onCanceled = {
+                        channel.close()
+                        canceled.complete(Unit)
+                    })
+
+                    if (afterABrokerClose) closeOnTheBroker(channel)
+                    withTimeout(5.seconds) { channel.close() }
+                    withTimeout(5.seconds) { canceled.await() }
+                    assertEquals(ConnectionState.CLOSED, channel.state)
+                } finally {
+                    runCatching { withTimeout(5.seconds) { connection.openChannel().queueDelete(queue) } }
+                }
+            }
+            assertConnectionWorks(connection)
         }
     }
 

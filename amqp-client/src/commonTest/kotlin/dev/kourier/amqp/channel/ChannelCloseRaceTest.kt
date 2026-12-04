@@ -167,6 +167,26 @@ class ChannelCloseRaceTest {
     }
 
     @Test
+    fun closeFromTheCancellationOfAConsumerDoesNotHang() = runTest {
+        withLateCleanUpConnection { connection ->
+            val witness = witness(connection)
+            val channel = connection.openChannel()
+            val queue = "test-close-race-callback-${Uuid.random()}"
+            channel.queueDeclare(queue, durable = false, exclusive = false, autoDelete = true, arguments = emptyMap())
+            val canceled = CompletableDeferred<Unit>()
+            channel.basicConsume(queue, noAck = true, onDelivery = {}, onCanceled = {
+                channel.close()
+                canceled.complete(Unit)
+            })
+
+            withTimeout(5.seconds) { channel.close() }
+            withTimeout(5.seconds) { canceled.await() }
+
+            assertStillDelivers(connection, witness)
+        }
+    }
+
+    @Test
     fun closeOfAClosedChannelReturns() = runTest {
         withLateCleanUpConnection { connection ->
             val witness = witness(connection)
