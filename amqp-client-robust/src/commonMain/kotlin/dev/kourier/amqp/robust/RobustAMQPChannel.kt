@@ -62,8 +62,14 @@ open class RobustAMQPChannel(
     @Volatile
     private var pendingRestore = false
 
+    // Completed once the broker's last close has been handled (the channel restored, or the restore skipped or failed).
+    // A close() refused because the broker had just closed the channel waits for it, then closes the restored channel.
+    @Volatile
+    private var brokerCloseHandled = CompletableDeferred(Unit)
+
     override fun onBrokerClose() {
         pendingRestore = true
+        if (brokerCloseHandled.isCompleted) brokerCloseHandled = CompletableDeferred()
     }
 
     // Adjusted delivery tag tracking (similar to Java client's RecoveryAwareChannelN):
@@ -531,10 +537,40 @@ open class RobustAMQPChannel(
         if (currentChannelRestoreContext() == null) restoreCompleted.await()
     }
 
+    override suspend fun close(reason: String, code: UShort): AMQPResponse.Channel.Closed = try {
+        super.close(reason, code)
+    } catch (e: AMQPException.ChannelClosed) {
+        if (e.isInitiatedByApplication) throw e
+        // The broker had just closed the channel, and a channel.close would have closed the connection: close the
+        // channel once its restore has opened it again.
+        brokerCloseHandled.await()
+        // Under the latch: after a restore already running when the broker's close was handled, and atomically with
+        // the retry of a refused restore, which checks the state under it.
+        restoreLatch.withLock {
+            // The restore failed, or the broker refused it and it waits for its retry: the channel stays closed, and
+            // marking it closing stops the retries.
+            if (state == ConnectionState.CLOSED) {
+                state = ConnectionState.SHUTTING_DOWN
+                throw e
+            }
+        }
+        super.close(reason, code)
+    }
+
     override suspend fun cancelAll(channelClosed: AMQPException.ChannelClosed) {
         if (channelClosed.isInitiatedByApplication) return super.cancelAll(channelClosed)
+        val handled = brokerCloseHandled
+        try {
+            restoreAfterBrokerClose()
+        } finally {
+            handled.complete(Unit)
+        }
+    }
 
+    private suspend fun restoreAfterBrokerClose() {
         if (state == ConnectionState.CLOSED) return // Already closed
+        // The application is closing the channel (its close crossed the broker's): it is not restored.
+        if (state == ConnectionState.SHUTTING_DOWN) return
         // If the connection itself is not open, connectionFactory() will restore this channel;
         // attempting a channel-level restore here would race with that.
         if (connection.state != ConnectionState.OPEN) return
@@ -941,6 +977,19 @@ open class RobustAMQPChannel(
         }
     }
 
+    /**
+     * Runs the ack, nack or reject of [deliveryTag], ignoring it when the broker has just closed the channel: its
+     * delivery is requeued by the broker, as for a stale delivery tag once the channel is restored.
+     */
+    private suspend inline fun ignoringBrokerClose(what: String, deliveryTag: ULong, send: () -> Unit) {
+        try {
+            send()
+        } catch (e: AMQPException.ChannelClosed) {
+            if (e.isInitiatedByApplication) throw e
+            logger.debug("Ignoring $what for delivery tag $deliveryTag: channel $id was closed by the broker")
+        }
+    }
+
     override suspend fun basicAck(deliveryTag: ULong, multiple: Boolean) {
         // Silently ignore acks for stale delivery tags (from before channel restoration)
         // This prevents PRECONDITION_FAILED errors when acking old messages
@@ -951,7 +1000,7 @@ open class RobustAMQPChannel(
             logger.debug("Ignoring ack for stale delivery tag $deliveryTag (offset: $deliveryTagOffsetBeforeRestore)")
             return
         }
-        super.basicAck(brokerTag, multiple)
+        ignoringBrokerClose("ack", deliveryTag) { super.basicAck(brokerTag, multiple) }
     }
 
     override suspend fun basicNack(deliveryTag: ULong, multiple: Boolean, requeue: Boolean) {
@@ -963,7 +1012,7 @@ open class RobustAMQPChannel(
             logger.debug("Ignoring nack for stale delivery tag $deliveryTag (offset: $deliveryTagOffsetBeforeRestore)")
             return
         }
-        super.basicNack(brokerTag, multiple, requeue)
+        ignoringBrokerClose("nack", deliveryTag) { super.basicNack(brokerTag, multiple, requeue) }
     }
 
     override suspend fun basicReject(deliveryTag: ULong, requeue: Boolean) {
@@ -975,7 +1024,7 @@ open class RobustAMQPChannel(
             logger.debug("Ignoring reject for stale delivery tag $deliveryTag (offset: $deliveryTagOffsetBeforeRestore)")
             return
         }
-        super.basicReject(brokerTag, requeue)
+        ignoringBrokerClose("reject", deliveryTag) { super.basicReject(brokerTag, requeue) }
     }
 
     override suspend fun confirmSelect(): AMQPResponse.Channel.Confirm.Selected {

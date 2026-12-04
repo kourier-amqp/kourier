@@ -59,8 +59,14 @@ open class DefaultAMQPConnection(
 
     protected val logger = KtorSimpleLogger("AMQPConnection")
 
-    @Volatile
-    override var state = ConnectionState.CLOSED
+    // Observable, so that openChannel() can wait for a reconnecting connection to be open again.
+    private val stateFlow = MutableStateFlow(ConnectionState.CLOSED)
+
+    override var state: ConnectionState
+        get() = stateFlow.value
+        set(value) {
+            stateFlow.value = value
+        }
 
     protected var socket: Socket? = null
     protected var readChannel: ByteReadChannel? = null
@@ -76,7 +82,7 @@ open class DefaultAMQPConnection(
     protected var heartbeatWatchdogSubscription: Job? = null
 
     // Monotonic timestamp of the last frame received from the broker; updated by the read loop
-    // and read by the watchdog. @Volatile for cross-coroutine visibility (same pattern as state).
+    // and read by the watchdog. @Volatile for cross-coroutine visibility.
     @Volatile
     private var lastFrameReceivedAt = TimeSource.Monotonic.markNow()
 
@@ -156,11 +162,16 @@ open class DefaultAMQPConnection(
         // Connected response before our subscription is wired up under multi-thread dispatch.
         // `onSubscription` must be applied directly to the SharedFlow (it isn't defined for
         // plain Flow), so attach it first and filter afterwards.
-        val response = withTimeout(config.server.timeout.inWholeMilliseconds) {
-            connectionResponses
-                .onSubscription { write(Protocol.PROTOCOL_START_0_9_1) }
-                .filterIsInstance<AMQPResponse.Connection.Connected>()
-                .first()
+        val response = try {
+            withTimeout(config.server.timeout.inWholeMilliseconds) {
+                connectionResponses
+                    .onSubscription { write(Protocol.PROTOCOL_START_0_9_1) }
+                    .filterIsInstance<AMQPResponse.Connection.Connected>()
+                    .first()
+            }
+        } catch (e: Throwable) {
+            abandonHandshake()
+            throw e
         }
 
         this.channelMax = response.channelMax
@@ -169,6 +180,21 @@ open class DefaultAMQPConnection(
         this.state = ConnectionState.OPEN
         connectionOpened.complete(Unit)
         logger.debug("Connected to AMQP broker at ${config.server.host}:${config.server.port}")
+    }
+
+    /**
+     * Drops the socket of a handshake that failed (it timed out, e.g. because the broker aborted it with a
+     * `handshake_error`), so that the next [connect] opens a new socket instead of returning on this one.
+     */
+    private fun abandonHandshake() {
+        socketSubscription?.cancel()
+        heartbeatSubscription?.cancel()
+        heartbeatWatchdogSubscription?.cancel()
+        socket?.close()
+        socketSubscription = null
+        heartbeatSubscription = null
+        heartbeatWatchdogSubscription = null
+        socket = null
     }
 
     protected open fun startListening() {
@@ -367,17 +393,21 @@ open class DefaultAMQPConnection(
                     channelId = frame.channelId,
                     payload = Frame.Method.Channel.CloseOk
                 )
+                val exception = AMQPException.ChannelClosed(
+                    replyCode = payload.replyCode,
+                    replyText = payload.replyText,
+                    isInitiatedByApplication = false
+                )
+                // Arm restore BEFORE the Channel.Closed is observable (and before the frames of the channel are
+                // refused, which a robust close() relies on), so exactly one restore runs per broker close —
+                // consumed by the first of the two restore triggers (the launch below + the in-flight RPC's
+                // `.also { cancelAll }`). See NEW-31.
+                channel?.onBrokerClose()
+                // Before the close-ok: once the broker has it, it forgets the channel, and closes the whole
+                // connection on any other frame sent on the channel (e.g. an ack racing this close).
+                channel?.refuseFramesAfterBrokerClose(exception)
                 write(closeOk)
                 channel?.let { channel ->
-                    val exception = AMQPException.ChannelClosed(
-                        replyCode = payload.replyCode,
-                        replyText = payload.replyText,
-                        isInitiatedByApplication = false
-                    )
-                    // Arm restore BEFORE the Channel.Closed is observable, so exactly one restore
-                    // runs per broker close — consumed by the first of the two restore triggers
-                    // (this launch + the in-flight RPC's `.also { cancelAll }`). See NEW-31.
-                    channel.onBrokerClose()
                     channel.channelResponses.emit(
                         AMQPResponse.Channel.Closed(
                             channelId = frame.channelId,
@@ -594,7 +624,17 @@ open class DefaultAMQPConnection(
     }
 
     @InternalAmqpApi
-    override suspend fun write(vararg frames: Frame) {
+    override suspend fun write(vararg frames: Frame) = writeFrames(frames, check = null)
+
+    /**
+     * Writes frames of [channel], unless the channel refuses them because it is closing or closed. The channel checks
+     * under the write lock, so that none of its frames can be written after its close.
+     */
+    @PublishedApi
+    internal suspend fun writeOnChannel(channel: DefaultAMQPChannel, vararg frames: Frame) =
+        writeFrames(frames) { channel.checkCanSend(frames) }
+
+    private suspend fun writeFrames(frames: Array<out Frame>, check: (() -> Unit)?) {
         val isHeartbeatOnly = frames.all { it.payload is Frame.Heartbeat }
         if (!isHeartbeatOnly && writeBlocked.value) {
             // Only subscribe (allocates a Flow collector) if we actually need to wait;
@@ -603,6 +643,7 @@ open class DefaultAMQPConnection(
         }
         writeMutex.withLock { // Ensure that all frames are sent in order, without any other writes in between
             if (connectionClosed.isCompleted) throw connectionClosed.await()
+            check?.invoke()
             frames.forEach { frame ->
                 logger.debug("Sent AMQP frame: $frame")
                 write(ProtocolBinary.encodeToByteArray(frame))
@@ -626,8 +667,22 @@ open class DefaultAMQPConnection(
         DefaultAMQPChannel(this, id, frameMax)
 
     override suspend fun openChannel(): AMQPChannel {
+        awaitOpen()
         val channelId = channels.reserveNext() ?: throw AMQPException.TooManyOpenedChannels
         return createChannel(channelId, frameMax).also { it.open() }
+    }
+
+    /**
+     * Waits for the connection to be open, or throws once it is closed. A connection that reconnects is not open until
+     * its handshake completes: a `channel.open` sent during the handshake makes the broker abort it.
+     */
+    private suspend fun awaitOpen() {
+        if (state == ConnectionState.OPEN) return
+        val closed = merge(
+            stateFlow.filter { it == ConnectionState.OPEN }.map<ConnectionState, AMQPException.ConnectionClosed?> { null },
+            flow { emit(connectionClosed.await()) },
+        ).first()
+        if (closed != null) throw closed
     }
 
     override suspend fun sendHeartbeat() {

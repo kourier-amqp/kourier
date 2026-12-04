@@ -9,6 +9,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.channels.produce
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.concurrent.Volatile
@@ -37,6 +38,17 @@ open class DefaultAMQPChannel(
 
     @InternalAmqpApi
     val writeMutex = Mutex()
+
+    // The close in progress, if any: a second close waits for it, and then sends nothing. Set under closeMutex.
+    private val closeMutex = Mutex()
+    private var closeAttempt: CompletableDeferred<Unit>? = null
+
+    // Set once the channel must send nothing more: the application has sent its close, or the broker has closed it.
+    // The broker forgets the channel once it has answered (or received) the close-ok, and answers any later frame on
+    // it with a connection error (CHANNEL_ERROR 504 "expected 'channel.open'"), which closes every other channel of
+    // the connection. Checked and set under the write lock of the connection, see [checkCanSend].
+    @Volatile
+    private var sendRefusal: AMQPException.ChannelClosed? = null
 
     @InternalAmqpApi
     var nextMessage: PartialDelivery? = null
@@ -92,7 +104,46 @@ open class DefaultAMQPChannel(
     override suspend fun write(vararg frames: Frame) {
         if (channelClosed.isCompleted) throw channelClosed.await()
         prepareForWrite()
-        connection.write(*frames)
+        connection.writeOnChannel(this, *frames)
+    }
+
+    /**
+     * Throws instead of letting [frames] be written once the channel refuses them (see [sendRefusal]). Called by the
+     * connection under its write lock: a frame written before the close of the channel is written before it, and any
+     * frame after it is refused here rather than sent to the broker.
+     */
+    internal fun checkCanSend(frames: Array<out Frame>) {
+        val payload = frames.singleOrNull()?.payload
+        val refusal = sendRefusal
+        if (refusal == null) {
+            if (payload is Frame.Method.Channel.Close) {
+                // The close of the application: anything written after it is refused, anything written before (e.g.
+                // the restore a robust channel waits for before closing) is not.
+                sendRefusal = AMQPException.ChannelClosed(
+                    replyCode = payload.replyCode,
+                    replyText = payload.replyText,
+                    isInitiatedByApplication = true,
+                )
+            }
+            return
+        }
+        if (payload is Frame.Method.Channel.Open && !refusal.isInitiatedByApplication) {
+            // The channel is opened again after the broker closed it (the restore of a robust channel).
+            sendRefusal = null
+            return
+        }
+        throw refusal
+    }
+
+    /**
+     * Called by the connection read loop when the broker closes this channel, *before* it answers with the close-ok:
+     * from then on, the channel sends nothing more until it is opened again.
+     */
+    internal fun refuseFramesAfterBrokerClose(closed: AMQPException.ChannelClosed) {
+        // A close of the application crossed the broker's: the channel is being closed for good, and a restore of a
+        // robust channel must not open it again.
+        if (sendRefusal?.isInitiatedByApplication == true) return
+        sendRefusal = closed
     }
 
     @InternalAmqpApi
@@ -120,7 +171,7 @@ open class DefaultAMQPChannel(
                 // re-enter the mutex chain and deadlock against an in-progress restore. The
                 // pre-mutex `prepareForWrite()` hook handles any required wait state.
                 channelResponses
-                    .onSubscription { connection.write(*frames) }
+                    .onSubscription { connection.writeOnChannel(this@DefaultAMQPChannel, *frames) }
                     .filter { it is T || it is AMQPResponse.Channel.Closed }
                     .first()
             } ?: throw AMQPException.RpcTimeout(channelId = id, timeout = connection.config.server.rpcTimeout)
@@ -189,6 +240,52 @@ open class DefaultAMQPChannel(
         reason: String,
         code: UShort,
     ): AMQPResponse.Channel.Closed {
+        while (true) {
+            // Already closed by the application: a second channel.close would reach the broker after it has forgotten
+            // the channel, and the broker would close the connection.
+            if (channelClosed.isCompleted && channelClosed.await().isInitiatedByApplication) {
+                return AMQPResponse.Channel.Closed(channelId = id)
+            }
+            // A single close at a time. The others wait for it without holding a lock: a close called from a callback
+            // of a consumer, which the running close waits for, returns as soon as the channel is closed.
+            val (attempt, running) = closeMutex.withLock {
+                val current = closeAttempt
+                if (current != null && !current.isCompleted) null to current
+                else CompletableDeferred<Unit>().also { closeAttempt = it } to null
+            }
+            if (running != null) {
+                select {
+                    running.onJoin {}
+                    channelClosed.onJoin {}
+                }
+                continue
+            }
+            try {
+                return closeOnce(reason, code)
+            } finally {
+                attempt!!.complete(Unit)
+            }
+        }
+    }
+
+    private suspend fun closeOnce(reason: String, code: UShort): AMQPResponse.Channel.Closed {
+        val closed = AMQPException.ChannelClosed(
+            replyCode = code,
+            replyText = reason,
+            isInitiatedByApplication = true
+        )
+        val refusal = sendRefusal
+        if (refusal != null && !channelClosed.isCompleted) {
+            // The broker has closed the channel, and its close is being handled: there is nothing to close on the
+            // broker, which would close the connection on a channel.close (a robust channel is restored meanwhile).
+            if (!refusal.isInitiatedByApplication) throw refusal
+            // A previous close() sent the close and failed before its answer (e.g. RpcTimeout): the broker forgets
+            // the channel. Complete the close locally, and end the listeners still waiting for the answer.
+            channelClosed.complete(closed)
+            channelResponses.emit(AMQPResponse.Channel.Closed(channelId = id))
+            cancelAll(closed)
+            return AMQPResponse.Channel.Closed(channelId = id)
+        }
         this.state = ConnectionState.SHUTTING_DOWN
         val close = Frame(
             channelId = id,
@@ -200,13 +297,7 @@ open class DefaultAMQPChannel(
             )
         )
         return writeAndWaitForResponse<AMQPResponse.Channel.Closed>(close).also {
-            cancelAll(
-                AMQPException.ChannelClosed(
-                    replyCode = code,
-                    replyText = reason,
-                    isInitiatedByApplication = true
-                )
-            )
+            cancelAll(closed)
         }
     }
 

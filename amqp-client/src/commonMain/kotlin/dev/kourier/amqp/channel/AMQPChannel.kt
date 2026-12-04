@@ -83,6 +83,10 @@ interface AMQPChannel {
     /**
      * Closes the channel.
      *
+     * Once the close has started, the channel sends nothing more: an operation that would send a frame on it (an ack,
+     * a nack, a publish…) throws [AMQPException.ChannelClosed] instead. Closing a channel the
+     * application has already closed does nothing.
+     *
      * @param reason Reason that can be logged by the broker.
      * @param code Code that can be logged by the broker.
      *
